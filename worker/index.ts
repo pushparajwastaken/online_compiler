@@ -1,159 +1,68 @@
+import { createPrisma } from "@compiler/db";
 import { createClient } from "redis";
-import fs from "fs";
-import { spawn } from "child_process";
-import { prisma } from "./db";
+import { docker } from "./src/docker";
+import { processSubmission } from "./src/processor";
+import { createQueue } from "./src/queue";
+import { execute, RUNNER_IMAGE } from "./src/sandbox";
 
-const client = createClient()
-client.connect()
-    .then(async () => {
-        while(1) {
-            const response = await client.rPop("problems");
-            if (!response) {
-                await new Promise((r) => setTimeout(r, 1000));
-                continue;
-            }
+const concurrency = Number(process.env.WORKER_CONCURRENCY ?? 2);
+if (!Number.isInteger(concurrency) || concurrency < 1) {
+  throw new Error("WORKER_CONCURRENCY must be a whole number of at least 1.");
+}
 
-            const parsedResponse = JSON.parse(response);
-            const code = parsedResponse.code;
-            const language = parsedResponse.language;
-            const submissionId = parsedResponse.submissionId;
-            console.log("processing question for user " + parsedResponse.userId);
-            let finalOutput = "";
+const image = await docker(["image", "inspect", RUNNER_IMAGE]);
+if (image.exitCode !== 0) {
+  console.error("Docker is not running, or the runner image is missing (bun run runner:build).");
+  process.exit(1);
+}
 
-            //TODO: Add a timeout so that if the user code takes more than 5 seconds to execute
-            // you change the status in the DB to TLE. 
+const prisma = createPrisma();
+const deps = {
+  find: (id: string) => prisma.submissions.findUnique({ where: { id } }),
+  save: async (id: string, result: Awaited<ReturnType<typeof execute>>) => {
+    await prisma.submissions.update({ where: { id }, data: result });
+  },
+  execute,
+};
 
-            if (language === "cpp") {
-                console.log("Running users c++ code")
-                const filePath = __dirname + "/code/a.cpp";
-                fs.writeFileSync(filePath, code);
-                const reponseCompiler = spawn("g++", [filePath, "-o", "./code/out"]);
-                let exitCodeCompiler = null;
-                await new Promise<void>(resolve => {
-                    reponseCompiler.on("exit", async (exitCode) => {
-                        exitCodeCompiler = exitCode;
-                        if (exitCode !== 0) {
-                            await prisma.submissions.update({
-                                where: {
-                                    id: submissionId
-                                },
-                                data: {
-                                    status: "Failure",
-                                }
-                            })
-                        }
-                        resolve()
-                    })
-                })
-                
-                if (exitCodeCompiler !== 0) {
-                    continue;
-                }
+/** The client reconnects by itself; without this listener a lost connection ends the process. */
+async function connect() {
+  const client = createClient({ url: process.env.REDIS_URL });
+  client.on("error", (error) => console.error("Redis:", error.message || error.code));
+  await client.connect();
+  return client;
+}
 
-                const response = spawn("./code/out");
-                response.stdout.on("data", (chunk) => {
-                    finalOutput += chunk.toString();
-                })
+const pause = () => Bun.sleep(1000);
 
-                await new Promise<void>(resolve => {
-                    response.on("exit", async (exitCode) => {
-                        console.log(exitCode);
-                        if (exitCode === 0) {
-                            await prisma.submissions.update({
-                                where: {
-                                    id: submissionId
-                                },
-                                data: {
-                                    status: "Success",
-                                    output: finalOutput
-                                }
-                            })
-                        } else {
-                            await prisma.submissions.update({
-                                where: {
-                                    id: submissionId
-                                },
-                                data: {
-                                    status: "Failure",
-                                }
-                            })
-                        }
-                        resolve()
-                    })
-                })
-
-                // sandboxing
-            }
-
-            if (language === "js") {
-                const filePath = __dirname + "/code/a.js";
-                console.log("Running users js code")
-                fs.writeFileSync(filePath, code);
-                const response = spawn("node", [filePath]);
-                response.stdout.on("data", (chunk) => {
-                    finalOutput += chunk.toString();
-                })
-                await new Promise<void>(resolve => {
-                    response.on("exit", async (exitCode) => {
-                        if (exitCode === 0) {
-                            await prisma.submissions.update({
-                                where: {
-                                    id: submissionId
-                                },
-                                data: {
-                                    status: "Success",
-                                    output: finalOutput
-                                }
-                            })
-                        } else {
-                            await prisma.submissions.update({
-                                where: {
-                                    id: submissionId
-                                },
-                                data: {
-                                    status: "Failure",
-                                }
-                            })
-                        }
-                        resolve()
-                    })
-                })
-            }
-
-            if (language === "py") {
-                const filePath = __dirname + "/code/a.py";
-                console.log("Running users js code")
-                fs.writeFileSync(filePath, code);
-                const response = spawn("python3", [filePath]);
-                response.stdout.on("data", (chunk) => {
-                    finalOutput += chunk.toString();
-                })
-                await new Promise<void>(resolve => {
-                    response.on("exit", async (exitCode) => {
-                        if (exitCode === 0) {
-                            await prisma.submissions.update({
-                                where: {
-                                    id: submissionId
-                                },
-                                data: {
-                                    status: "Success",
-                                    output: finalOutput
-                                }
-                            })
-                        } else {
-                            await prisma.submissions.update({
-                                where: {
-                                    id: submissionId
-                                },
-                                data: {
-                                    status: "Failure",
-                                }
-                            })
-                        }
-                        resolve()
-                    })
-                })
-            }
-            // Update the status in the DB
-        }
+async function consume(): Promise<never> {
+  const queue = createQueue(await connect());
+  for (;;) {
+    const id = await queue.claim(5).catch(async (error) => {
+      console.error("Could not read the queue:", error.message);
+      await pause();
+      return null;
     });
+    if (!id) continue;
+
+    for (;;) {
+      try {
+        await processSubmission(id, deps);
+        await queue.ack(id);
+        console.log(`Finished ${id}`);
+        break;
+      } catch (error) {
+        console.error(`Could not finish ${id}, retrying:`, error);
+        await pause();
+      }
+    }
+  }
+}
+
+const startupClient = await connect();
+const recovered = await createQueue(startupClient).recover();
+startupClient.destroy();
+if (recovered > 0) console.log(`Put ${recovered} unfinished submission(s) back in the queue.`);
+
+console.log(`Worker ready, running up to ${concurrency} program(s) at once.`);
+await Promise.all(Array.from({ length: concurrency }, consume));

@@ -1,0 +1,8 @@
+{
+  "name": "@compiler/shared",
+  "private": true,
+  "type": "module",
+  "exports": "./index.ts",
+  "scripts": { "typecheck": "tsc --noEmit" },
+  "devDependencies": { "@types/bun": "^1.3.0", "typescript": "^5.9.3" }
+}

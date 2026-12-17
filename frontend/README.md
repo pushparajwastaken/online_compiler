@@ -1,21 +1,5 @@
-# bun-react-tailwind-shadcn-template
+# frontend
 
-To install dependencies:
+The editor page. See the [root README](../README.md) to set up and run everything.
 
-```bash
-bun install
-```
-
-To start a development server:
-
-```bash
-bun dev
-```
-
-To run for production:
-
-```bash
-bun start
-```
-
-This project was created using `bun init` in bun v1.3.11. [Bun](https://bun.com) is a fast all-in-one JavaScript runtime.
+Tailwind's CLI writes `src/generated.css` from `styles/globals.css`. Edit only the latter.

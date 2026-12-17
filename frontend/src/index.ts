@@ -1,41 +1,36 @@
 import { serve } from "bun";
 import index from "./index.html";
 
+const BACKEND_URL = process.env.BACKEND_URL ?? "http://127.0.0.1:3000";
+
+/** Forwards /api/* to the API, so the browser only ever talks to this server. */
+async function forwardToApi(req: Request): Promise<Response> {
+  const { pathname, search } = new URL(req.url);
+  const target = `${BACKEND_URL}${pathname.replace(/^\/api/, "")}${search}`;
+  try {
+    const response = await fetch(target, {
+      method: req.method,
+      headers: { "Content-Type": req.headers.get("Content-Type") ?? "application/json" },
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer(),
+      redirect: "manual",
+    });
+    return new Response(response.body, {
+      status: response.status,
+      headers: { "Content-Type": response.headers.get("Content-Type") ?? "application/json" },
+    });
+  } catch {
+    return Response.json({ error: "The API is not reachable." }, { status: 503 });
+  }
+}
+
 const server = serve({
+  hostname: "127.0.0.1",
+  port: Number(process.env.FRONTEND_PORT ?? 3003),
   routes: {
-    // Serve index.html for all unmatched routes.
+    "/api/*": forwardToApi,
     "/*": index,
-
-    "/api/hello": {
-      async GET(req) {
-        return Response.json({
-          message: "Hello, world!",
-          method: "GET",
-        });
-      },
-      async PUT(req) {
-        return Response.json({
-          message: "Hello, world!",
-          method: "PUT",
-        });
-      },
-    },
-
-    "/api/hello/:name": async req => {
-      const name = req.params.name;
-      return Response.json({
-        message: `Hello, ${name}!`,
-      });
-    },
   },
-
-  development: process.env.NODE_ENV !== "production" && {
-    // Enable browser hot reloading in development
-    hmr: true,
-
-    // Echo console logs from the browser to the server
-    console: true,
-  },
+  development: process.env.NODE_ENV !== "production" && { hmr: true, console: true },
 });
 
-console.log(`🚀 Server running at ${server.url}`);
+console.log(`Open http://localhost:${server.port}`);

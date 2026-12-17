@@ -1,0 +1,9 @@
+# Image that user programs run in: Node 24, Python 3 and g++.
+FROM node:24-trixie-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends g++ python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+USER 1000:1000
+WORKDIR /work
